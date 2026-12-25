@@ -88,7 +88,31 @@ type SubscriberConfig struct {
 	// Settings for cloud.google.com/go/pubsub client library.
 	ReceiveSettings pubsub.ReceiveSettings
 
+	// GenerateSubscription returns the desired subscription configuration.
+	// It is applied when the subscription is created. For an existing
+	// subscription it is only applied when UpdateSubscriptionIfExists is set.
 	GenerateSubscription func(params GenerateSubscriptionParams) *pubsubpb.Subscription
+
+	// If true, when the subscription already exists, `Subscriber` compares it
+	// against the configuration from GenerateSubscription and updates the
+	// fields that differ. The same desired configuration is applied to every
+	// subscription this Subscriber manages.
+	//
+	// Only non-zero fields in the generated subscription are managed, so
+	// partial configuration never clears fields it does not mention, labels
+	// are merged over the existing ones, and booleans can only be turned on,
+	// not off. An empty ExpirationPolicy means never expire. Zero retry
+	// backoffs count as omitted. There is no way to remove a dead letter or retry policy this
+	// way. Differences in fields that cannot change after creation (filter,
+	// message ordering) or that this pull adapter does not manage (delivery
+	// type, message transforms) return ErrSubscriptionConfigMismatch instead
+	// of being silently ignored. Tags cannot be read back from the server,
+	// so they are not verified. No update call is made when the subscription
+	// already matches.
+	//
+	// Updating requires the pubsub.subscriptions.update permission, which is
+	// why this is opt-in. It has no effect without GenerateSubscription.
+	UpdateSubscriptionIfExists bool
 
 	ClientOptions []option.ClientOption
 	ClientConfig  *pubsub.ClientConfig
@@ -376,7 +400,7 @@ func (s *Subscriber) subscription(ctx context.Context, subscriptionName, topicNa
 		Subscription: fullyQualifiedSubscriptionName(s.config.ProjectID, subscriptionName),
 	})
 	if err == nil {
-		return s.existingSubscriber(sub, subResp, topicName)
+		return s.existingSubscriber(ctx, sub, subResp, topicName, nil, false)
 	}
 	if err != nil {
 		st, ok := status.FromError(err)
@@ -410,10 +434,12 @@ func (s *Subscriber) subscription(ctx context.Context, subscriptionName, topicNa
 		}
 	}
 
-	var subConfig *pubsubpb.Subscription
+	var generated *pubsubpb.Subscription
 	if s.config.GenerateSubscription != nil {
-		subConfig = s.config.GenerateSubscription(GenerateSubscriptionParams{})
-	} else {
+		generated = s.config.GenerateSubscription(GenerateSubscriptionParams{})
+	}
+	subConfig := generated
+	if subConfig == nil {
 		subConfig = &pubsubpb.Subscription{}
 	}
 
@@ -423,6 +449,22 @@ func (s *Subscriber) subscription(ctx context.Context, subscriptionName, topicNa
 	_, err = s.client.SubscriptionAdminClient.CreateSubscription(ctx, subConfig)
 	if status.Code(err) == codes.AlreadyExists {
 		s.logger.Debug("Subscription already exists", watermill.LogFields{"subscription": subscriptionName})
+
+		if !s.config.UpdateSubscriptionIfExists || generated == nil {
+			sub.ReceiveSettings = s.config.ReceiveSettings
+			return sub, nil
+		}
+
+		// Another instance created it first. Treat it as existing so the
+		// desired configuration is still reconciled.
+		subResp, err := s.client.SubscriptionAdminClient.GetSubscription(ctx, &pubsubpb.GetSubscriptionRequest{
+			Subscription: fullyQualifiedSubscriptionName(s.config.ProjectID, subscriptionName),
+		})
+		if err != nil {
+			return nil, errors.Wrapf(err, "could not get subscription %s", subscriptionName)
+		}
+
+		return s.existingSubscriber(ctx, sub, subResp, topicName, generated, true)
 	} else if err != nil {
 		return nil, errors.Wrap(err, "cannot create subscription")
 	}
@@ -450,20 +492,22 @@ func (s *Subscriber) initClient(ctx context.Context) error {
 	return nil
 }
 
-func (s *Subscriber) existingSubscriber(sub *pubsub.Subscriber, subscription *pubsubpb.Subscription, topic string) (*pubsub.Subscriber, error) {
+func (s *Subscriber) existingSubscriber(ctx context.Context, sub *pubsub.Subscriber, subscription *pubsubpb.Subscription, topic string, desired *pubsubpb.Subscription, generated bool) (*pubsub.Subscriber, error) {
 	sub.ReceiveSettings = s.config.ReceiveSettings
 
-	if s.config.DoNotEnforceSubscriptionAttachedToTopic {
-		return sub, nil
+	if !s.config.DoNotEnforceSubscriptionAttachedToTopic {
+		fullName := fullyQualifiedTopicName(s.config.topicProjectID(), topic)
+
+		if subscription.Topic != fullName {
+			return nil, errors.Wrap(
+				ErrUnexpectedTopic,
+				fmt.Sprintf("topic of existing sub: %s; expecting: %s", subscription.Topic, fullName),
+			)
+		}
 	}
 
-	fullName := fullyQualifiedTopicName(s.config.topicProjectID(), topic)
-
-	if subscription.Topic != fullName {
-		return nil, errors.Wrap(
-			ErrUnexpectedTopic,
-			fmt.Sprintf("topic of existing sub: %s; expecting: %s", subscription.Topic, fullName),
-		)
+	if err := s.reconcileSubscription(ctx, subscription, desired, generated); err != nil {
+		return nil, err
 	}
 
 	return sub, nil

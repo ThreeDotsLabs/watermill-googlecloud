@@ -19,7 +19,10 @@ require (
 	google.golang.org/grpc v1.81.0
 )
 
-require cloud.google.com/go/pubsub/v2 v2.6.0
+require (
+	cloud.google.com/go/pubsub/v2 v2.6.0
+	google.golang.org/protobuf v1.36.11
+)
 
 require (
 	cloud.google.com/go/auth v0.20.0 // indirect
@@ -48,6 +51,5 @@ require (
 	golang.org/x/time v0.15.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260511170946-3700d4141b60 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260511170946-3700d4141b60 // indirect
-	google.golang.org/protobuf v1.36.11 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
